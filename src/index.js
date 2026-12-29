@@ -47,6 +47,9 @@ import {
   isUserManager,
   manageablePlatforms,
 } from './admin-access.js';
+import { handlePrompts } from './prompts.js';
+import { getGroupModels, handleGroupModels } from './group-models.js';
+import { createImageWorkflow, enqueueSidecar } from './workflow-dispatch.js';
 import { applyWorkflowOverrides, normalizeWorkflowConfig } from './workflow-config.js';
 import {
   buildShopeeWorkbook, compareShopeeTemplateSemantics, parseShopeeTemplate, sha256Hex,
@@ -76,6 +79,12 @@ function json(data, status = 200) {
   return new Response(JSON.stringify(data), { status, headers: { ...CORS_HEADERS, 'Content-Type': 'application/json' } });
 }
 function error(msg, status = 400) { return json({ success: false, error: msg }, status); }
+
+// 仅暂停 JST 写入、生成和投递，保留历史记录、导出和已在途的结果回调。
+const JST_PAUSED = true;
+function jstPausedResponse() {
+  return error('聚水潭暂时停用，仍可查看和导出历史任务', 409);
+}
 
 function uuid(len = 8) {
   const chars = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789';
@@ -235,6 +244,7 @@ async function requireTaskAccess(request, env, path, handler, control = false) {
     return error('无权访问该任务', 403);
   }
   if (isTaskExpired(task)) return error('任务缓存已过期并等待自动清理', 410);
+  if (JST_PAUSED && task.platform === 'jst' && control && request.method !== 'DELETE') return jstPausedResponse();
   return handler(task);
 }
 
@@ -292,6 +302,10 @@ export default {
         return requireAuth(request, env, () => handleGetUpdateLog(request, env));
 
       // --- 配置 (支持 ?platform=jst|shopee) ---
+      if (path === '/api/prompts')
+        return requireAuth(request, env, () => handlePrompts(request, env, { json, error, parseBody }));
+      if (path === '/api/group-models')
+        return requireAuth(request, env, () => handleGroupModels(request, env, { json, error, parseBody }));
       if (path === '/api/config' && method === 'GET')
         return requireAuth(request, env, () => handleGetConfig(request, env, url));
       if (path === '/api/config' && method === 'PUT')
@@ -1377,6 +1391,31 @@ function getJstVariationGroups(variations) {
   return groups;
 }
 
+function parseAuxiliaryImages(value) {
+  if (Array.isArray(value)) return value;
+  if (typeof value === 'string' && value.trim()) {
+    try {
+      const parsed = JSON.parse(value);
+      if (Array.isArray(parsed)) return parsed;
+    } catch (_) {}
+  }
+  return [];
+}
+
+// 标题（商品元数据）工作流请求体中的“全部参考图”：核心参考图 + 全部辅助图 + 每个一级规格的规格图，去重且剔除空值。
+function collectReferenceImages(coreImage, auxiliaryImages, variationGroups) {
+  const candidates = [coreImage, ...parseAuxiliaryImages(auxiliaryImages), ...(variationGroups || []).map(group => group?.image)];
+  const seen = new Set();
+  const urls = [];
+  for (const candidate of candidates) {
+    const url = String(candidate || '').trim();
+    if (!url || seen.has(url)) continue;
+    seen.add(url);
+    urls.push(url);
+  }
+  return urls;
+}
+
 function isGeneratedTaskImageKey(taskPrefix, key) {
   if (!key.startsWith(taskPrefix)) return false;
   const relative = key.slice(taskPrefix.length);
@@ -1634,6 +1673,7 @@ async function handleInitTask(request, env) {
   const body = await parseBody(request);
   const platform = body?.platform || 'jst';
   if (!['jst','shopee'].includes(platform)) return error('不支持的平台', 400);
+  if (JST_PAUSED && platform === 'jst') return jstPausedResponse();
   if (!canUsePlatform(request.auth, platform)) return error('当前用户无权创建该平台任务', 403);
   const taskId = uuid();
   await createTaskIndex(env, taskId, platform, '', request.auth?.username || '', request.auth?.group_id || 'default');
@@ -2103,15 +2143,10 @@ async function jstHandlePush(env, taskId, ctx, request) {
   if (detail.status !== 'pending') return error('只能推送等待中的任务', 400);
   const taskOwner = await getOne(env, "SELECT user_id,group_id FROM ews_tasks WHERE id=?", [taskId]);
   const ownerId = taskOwner?.user_id || request.auth?.username || '';
-  const { config, owner: pushUser } = await effectiveWorkflowConfig(env, 'jst', ownerId, taskOwner?.group_id);
+  const { config } = await effectiveWorkflowConfig(env, 'jst', ownerId, taskOwner?.group_id);
   const workflowFlags = workflowExecutionFlags(config);
   const callbackSecret = await callbackSecretForTask(env, taskOwner);
   const baseUrl = `${new URL(request.url).origin}/api/callback`;
-  const metadataWebhookUrl = workflowFlags.title ? config.n8n_title_webhook || '' : '';
-  const skuImageWebhookUrl = workflowFlags.skuImage ? config.n8n_sku_image_webhook || '' : '';
-  const mainWebhookUrl = config.n8n_main_webhook || '';
-  const subImageWebhookUrl = config.n8n_sub_image_webhook || '';
-  const detailWebhookUrl = workflowFlags.detail ? config.n8n_detail_webhook || '' : '';
   const mainImageCount = Math.min(Math.max(detail.main_image_count || 5, 1), 9);
   const detailImageCount = Math.min(Math.max(detail.detail_image_count || 5, 1), 9);
   const generateCount = detail.generate_count || 1;
@@ -2120,20 +2155,13 @@ async function jstHandlePush(env, taskId, ctx, request) {
   const variationGroups = productType === 'single' ? [] : getJstVariationGroups(detail.variants || []);
   const skuImageGroups = variationImageMode === 'ai' ? variationGroups : [];
 
-  const missingEnabledWebhooks = [];
-  if (workflowFlags.title && !metadataWebhookUrl) missingEnabledWebhooks.push('商品元数据');
-  if (workflowFlags.skuImage && skuImageGroups.length > 0 && !skuImageWebhookUrl) missingEnabledWebhooks.push('SKU图片');
-  if (missingEnabledWebhooks.length) return error('请先配置已开启的 JST 工作流 Webhook: ' + missingEnabledWebhooks.join('、'), 400);
-  if (!metadataWebhookUrl && !mainWebhookUrl && !subImageWebhookUrl && !detailWebhookUrl && !skuImageWebhookUrl)
-    return error('请先在系统配置页配置 JST 工作流 Webhook 地址后再推送', 400);
-
   const mode = detail.mode || 'full';
   const metadataSubTasks = Array.from({ length: generateCount }, (_, index) => ({ sub_task_id: String(index), set_index: index }));
-  const requiredCredits = (metadataWebhookUrl ? buildJstMetadataBatches(metadataSubTasks, detail.variants || [], productType).length : 0)
-    + (mainWebhookUrl ? generateCount : 0)
-    + deduplicatedPlanCount(!!subImageWebhookUrl, Math.max(0, mainImageCount - 1), generateCount, mode)
-    + deduplicatedPlanCount(!!detailWebhookUrl, detailImageCount, generateCount, mode)
-    + deduplicatedPlanCount(!!skuImageWebhookUrl, skuImageGroups.length, generateCount, mode);
+  const requiredCredits = (workflowFlags.title ? buildJstMetadataBatches(metadataSubTasks, detail.variants || [], productType).length : 0)
+    + generateCount
+    + deduplicatedPlanCount(true, Math.max(0, mainImageCount - 1), generateCount, mode)
+    + deduplicatedPlanCount(workflowFlags.detail, detailImageCount, generateCount, mode)
+    + deduplicatedPlanCount(workflowFlags.skuImage, skuImageGroups.length, generateCount, mode);
   if (!testMode) {
     const creditError = await pushCreditPreflightError(env, ownerId, requiredCredits);
     if (creditError) return error(creditError, 400);
@@ -2146,48 +2174,50 @@ async function jstHandlePush(env, taskId, ctx, request) {
     const subId = uuid(); subTaskIds.push(subId);
     await jstCreateSubTask(env, { id: subId, parent_task_id: taskId, set_index: i });
     await jstCreateExpectedImages(env, taskId, subId, i, skuImageGroups.length, mode, mainImageCount, detailImageCount,
-      !!mainWebhookUrl, !!subImageWebhookUrl, !!detailWebhookUrl, !!skuImageWebhookUrl);
+      true, true, workflowFlags.detail, workflowFlags.skuImage);
   }
   await env.DB.prepare("UPDATE ews_jst_tasks SET status='processing', queue_mode='auto', updated_at=datetime('now') WHERE id=?").bind(taskId).run();
   const subTasks = subTaskIds.map((id, i) => ({ sub_task_id: id, set_index: i, style_code: id.slice(0, 8) }));
+  const metadataReferenceImages = collectReferenceImages(detail.reference_image, detail.auxiliary_images, variationGroups);
   const allJobs = [];
 
-  if (metadataWebhookUrl) {
+  if (workflowFlags.title) {
     const metadataBatches = buildJstMetadataBatches(subTasks, detail.variants || [], productType);
     for (let batchIndex = 0; batchIndex < metadataBatches.length; batchIndex++) {
       const batch = metadataBatches[batchIndex];
-      const planId = uuid();
-      allJobs.push({ plan_id: planId, webhook_type: 'metadata', sub_task_id: batch.products[0]?.sub_task_id || '', url: metadataWebhookUrl,
+      const planId = uuid(16);
+      allJobs.push({ plan_id: planId, webhook_type: 'metadata', sub_task_id: batch.products[0]?.sub_task_id || '',
         data: { task_id: taskId, plan_id: planId, batch_index: batchIndex, batch_total: metadataBatches.length,
           source_brief: detail.source_brief || detail.description || '', reference_title: detail.topic_items || '',
+          reference_images: metadataReferenceImages,
           product_type: productType, products: batch.products, variants: batch.variants,
           callback_secret: callbackSecret, callback_url: baseUrl } });
     }
   }
   // main_1
-  if (mainWebhookUrl) for (const st of subTasks) allJobs.push({ webhook_type: 'main_1', sub_task_id: st.sub_task_id, url: mainWebhookUrl,
+  for (const st of subTasks) allJobs.push({ webhook_type: 'main_1', sub_task_id: st.sub_task_id,
     data: { task_id: taskId, sub_task_id: st.sub_task_id, set_index: st.set_index, reference_image: detail.reference_image,
       main_description: detail.main_description || '', auxiliary_images: detail.auxiliary_images || '', image_type: 'main', image_position: 1, callback_secret: callbackSecret, callback_url: baseUrl } });
   // sub_2~N
-  if (subImageWebhookUrl) for (let pos = 2; pos <= mainImageCount; pos++) for (const st of subTasks) {
+  for (let pos = 2; pos <= mainImageCount; pos++) for (const st of subTasks) {
     if (mode === 'dedup' && st.set_index > 0) continue;
-    allJobs.push({ webhook_type: 'sub_' + pos, sub_task_id: st.sub_task_id, url: subImageWebhookUrl,
+    allJobs.push({ webhook_type: 'sub_' + pos, sub_task_id: st.sub_task_id,
       data: { task_id: taskId, sub_task_id: st.sub_task_id, set_index: st.set_index, reference_image: detail.reference_image,
         main_description: detail.main_description || '', auxiliary_images: detail.auxiliary_images || '', image_type: 'sub', image_position: pos, callback_secret: callbackSecret, callback_url: baseUrl } });
   }
   // detail_1~M
-  if (detailWebhookUrl) for (let pos = 1; pos <= detailImageCount; pos++) for (const st of subTasks) {
+  if (workflowFlags.detail) for (let pos = 1; pos <= detailImageCount; pos++) for (const st of subTasks) {
     if (mode === 'dedup' && st.set_index > 0) continue;
-    allJobs.push({ webhook_type: 'detail_' + pos, sub_task_id: st.sub_task_id, url: detailWebhookUrl,
+    allJobs.push({ webhook_type: 'detail_' + pos, sub_task_id: st.sub_task_id,
       data: { task_id: taskId, sub_task_id: st.sub_task_id, set_index: st.set_index, reference_image: detail.reference_image,
         detail_description: detail.detail_description || '', auxiliary_images: detail.auxiliary_images || '', image_type: 'detail', image_position: pos, callback_secret: callbackSecret, callback_url: baseUrl } });
   }
   // sku
-  if (skuImageWebhookUrl && skuImageGroups.length > 0) for (const st of subTasks) {
+  if (workflowFlags.skuImage && skuImageGroups.length > 0) for (const st of subTasks) {
     if (mode === 'dedup' && st.set_index > 0) continue;
     for (let v = 0; v < skuImageGroups.length; v++) {
       const group = skuImageGroups[v];
-      allJobs.push({ webhook_type: 'sku_' + (v+1), sub_task_id: st.sub_task_id, url: skuImageWebhookUrl,
+      allJobs.push({ webhook_type: 'sku_' + (v+1), sub_task_id: st.sub_task_id,
         data: { task_id: taskId, sub_task_id: st.sub_task_id, set_index: st.set_index,
           sku_image: group.image || '',
           sku_description: group.description || '', image_type: 'sku', image_position: v+1, callback_secret: callbackSecret, callback_url: baseUrl } });
@@ -2198,8 +2228,8 @@ async function jstHandlePush(env, taskId, ctx, request) {
   const planRecords = [];
   for (let bi = 0; bi < allJobs.length; bi++) {
     const j = allJobs[bi];
-    const planId = j.plan_id || uuid();
-    planRecords.push({ id: planId, task_id: taskId, sub_task_id: j.sub_task_id, webhook_type: j.webhook_type, webhook_url: j.url || '', user_id: ownerId,
+    const planId = j.plan_id || uuid(16);
+    planRecords.push({ id: planId, task_id: taskId, sub_task_id: j.sub_task_id, webhook_type: j.webhook_type, webhook_url: 'workflow://image-workflow', user_id: ownerId,
       payload: JSON.stringify({ ...j.data, plan_id: planId, workflow_type: j.webhook_type }), batch_order: bi });
   }
   if (planRecords.length > 0) await jstCreatePushPlans(env, planRecords);
@@ -2223,37 +2253,27 @@ async function shopeeHandlePush(env, taskId, ctx, request) {
   const testMode = body?.test_mode === true;
   const taskOwner = await getOne(env, "SELECT user_id,group_id FROM ews_tasks WHERE id=?", [taskId]);
   const ownerId = taskOwner?.user_id || request.auth?.username || '';
-  const { config, owner: pushUser } = await effectiveWorkflowConfig(env, 'shopee', ownerId, taskOwner?.group_id);
+  const { config } = await effectiveWorkflowConfig(env, 'shopee', ownerId, taskOwner?.group_id);
   const workflowFlags = workflowExecutionFlags(config);
   const detail = await shopeeGetProduct(env, taskId);
   if (!detail) return error('商品不存在', 404);
   if (detail.status !== 'pending') return error('只能推送等待中的任务', 400);
+  const { configured } = await getGroupModels(env, taskOwner.group_id);
+  if (!configured.lk888 && !configured.grsai) return error('请先由本组管理员配置至少一个生图渠道的密钥', 409);
+  const skipMetadata = workflowFlags.title && !configured.metadata;
+  if (skipMetadata) workflowFlags.title = false;
   const productType = normalizeShopeeProductType(detail.product_type, detail.variations || []);
   const variationImageMode = normalizeShopeeVariationImageMode(detail.variation_image_mode, 'upload');
   const variantCombos = productType === 'single' ? [] : detail.variations || [];
   const variationGroups = getShopeeVariationGroups(variantCombos, variationImageMode);
   const skuImageGroups = variationImageMode === 'ai' ? variationGroups : [];
-  const titleWebhookUrl = workflowFlags.title ? config.n8n_title_webhook || '' : '';
-  const skuImageWebhookUrl = workflowFlags.skuImage ? config.n8n_sku_image_webhook || '' : '';
-  const mainWebhookUrl = config.n8n_main_webhook || '';
-  const subImageWebhookUrl = config.n8n_sub_image_webhook || '';
-  const requiredShopeeWebhooks = [
-    [mainWebhookUrl, '封面图'],
-    [subImageWebhookUrl, '附图'],
-  ];
-  if (workflowFlags.title) requiredShopeeWebhooks.push([titleWebhookUrl, '商品元数据']);
-  if (workflowFlags.skuImage && skuImageGroups.length > 0) requiredShopeeWebhooks.push([skuImageWebhookUrl, 'SKU变体图']);
-  const missingShopeeWebhooks = requiredShopeeWebhooks.filter(([url]) => !url).map(([, label]) => label);
-  if (missingShopeeWebhooks.length)
-    return error('请先在系统配置页配置 Shopee 必需工作流 Webhook: ' + missingShopeeWebhooks.join('、'), 400);
-
   const mainCount = 9;
   const generateCount = detail.generate_count || 1;
   const mode = detail.mode || 'full';
-  const requiredCredits = (titleWebhookUrl ? 1 : 0)
-    + (mainWebhookUrl ? generateCount : 0)
-    + deduplicatedPlanCount(!!subImageWebhookUrl, mainCount - 1, generateCount, mode)
-    + deduplicatedPlanCount(!!skuImageWebhookUrl, skuImageGroups.length, generateCount, mode);
+  const requiredCredits = (workflowFlags.title ? 1 : 0)
+    + generateCount
+    + deduplicatedPlanCount(true, mainCount - 1, generateCount, mode)
+    + deduplicatedPlanCount(workflowFlags.skuImage, skuImageGroups.length, generateCount, mode);
   if (!testMode) {
     const creditError = await pushCreditPreflightError(env, ownerId, requiredCredits);
     if (creditError) return error(creditError, 400);
@@ -2265,6 +2285,7 @@ async function shopeeHandlePush(env, taskId, ctx, request) {
   const baseUrl = new URL(request.url).origin + '/api/callback';
   const refImg = detail.reference_image || '';
   const auxImgs = detail.auxiliary_images || '';
+  const metadataReferenceImages = collectReferenceImages(refImg, auxImgs, variationGroups);
 
   // 创建子任务（每个子任务是一套 AI 生成后的 Shopee 商品资源）
   const subTaskIds = [];
@@ -2272,9 +2293,9 @@ async function shopeeHandlePush(env, taskId, ctx, request) {
     const subId = uuid(); subTaskIds.push(subId);
     await shopeeCreateSubTask(env, { id: subId, parent_task_id: taskId, set_index: i });
     const dedupShared = mode === 'dedup' && i > 0;
-    const expectedSubCount = (!dedupShared && subImageWebhookUrl) ? mainCount : 0;
-    const skuImageCount = (!dedupShared && skuImageWebhookUrl) ? skuImageGroups.length : 0;
-    await shopeeCreateExpectedImages(env, taskId, subId, i, expectedSubCount, 0, skuImageCount, !!mainWebhookUrl, !!subImageWebhookUrl && !dedupShared);
+    const expectedSubCount = !dedupShared ? mainCount : 0;
+    const skuImageCount = (!dedupShared && workflowFlags.skuImage) ? skuImageGroups.length : 0;
+    await shopeeCreateExpectedImages(env, taskId, subId, i, expectedSubCount, 0, skuImageCount, true, !dedupShared);
   }
   await updateTaskIndexStatus(env, taskId, 'processing');
   await env.DB.prepare("UPDATE ews_shopee_products SET status='processing', updated_at=datetime('now') WHERE id=?").bind(taskId).run();
@@ -2283,31 +2304,32 @@ async function shopeeHandlePush(env, taskId, ctx, request) {
   const allJobs = [];
 
   // 商品元数据
-  if (titleWebhookUrl) allJobs.push({ webhook_type: 'title', sub_task_id: subTasks[0]?.sub_task_id || '', url: titleWebhookUrl,
+  if (workflowFlags.title) allJobs.push({ webhook_type: 'title', sub_task_id: subTasks[0]?.sub_task_id || '',
     data: { task_id: taskId, source_brief: detail.source_brief || '', reference_title: detail.reference_title || '',
-      reference_image: refImg, auxiliary_images: auxImgs, sub_task_count: generateCount, sub_tasks: subTasks,
+      reference_image: refImg, auxiliary_images: auxImgs, reference_images: metadataReferenceImages,
+      sub_task_count: generateCount, sub_tasks: subTasks,
       product_type: productType, variation_name1: detail.variation_name1 || '', variation_name2: detail.variation_name2 || '',
       variants: variantCombos.map(variant => ({ id: variant.id, option1: variant.option1 || '', option2: variant.option2 || '' })),
       callback_secret: callbackSecret, callback_url: baseUrl } });
   // main_1
-  if (mainWebhookUrl) for (const st of subTasks) allJobs.push({ webhook_type: 'main_1', sub_task_id: st.sub_task_id, url: mainWebhookUrl,
+  for (const st of subTasks) allJobs.push({ webhook_type: 'main_1', sub_task_id: st.sub_task_id,
     data: { task_id: taskId, sub_task_id: st.sub_task_id, set_index: st.set_index, reference_image: refImg,
       main_description: detail.main_description || detail.source_brief || '', auxiliary_images: auxImgs,
       image_type: 'main', image_position: 1, callback_secret: callbackSecret, callback_url: baseUrl } });
   // sub_2~N
-  if (subImageWebhookUrl) for (let p = 2; p <= mainCount; p++) for (const st of subTasks) {
+  for (let p = 2; p <= mainCount; p++) for (const st of subTasks) {
     if (mode === 'dedup' && st.set_index > 0) continue;
-    allJobs.push({ webhook_type: 'sub_' + p, sub_task_id: st.sub_task_id, url: subImageWebhookUrl,
+    allJobs.push({ webhook_type: 'sub_' + p, sub_task_id: st.sub_task_id,
       data: { task_id: taskId, sub_task_id: st.sub_task_id, set_index: st.set_index, reference_image: refImg,
         main_description: detail.main_description || detail.source_brief || '', auxiliary_images: auxImgs,
         image_type: 'sub', image_position: p, callback_secret: callbackSecret, callback_url: baseUrl } });
   }
   // sku_1~V（按一级规格出图，二维规格复用一级规格图）
-  if (skuImageWebhookUrl && skuImageGroups.length > 0) for (const st of subTasks) {
+  if (workflowFlags.skuImage && skuImageGroups.length > 0) for (const st of subTasks) {
     if (mode === 'dedup' && st.set_index > 0) continue;
     for (let vi = 0; vi < skuImageGroups.length; vi++) {
       const group = skuImageGroups[vi];
-      allJobs.push({ webhook_type: 'sku_' + (vi+1), sub_task_id: st.sub_task_id, url: skuImageWebhookUrl,
+      allJobs.push({ webhook_type: 'sku_' + (vi+1), sub_task_id: st.sub_task_id,
         data: { task_id: taskId, sub_task_id: st.sub_task_id, set_index: st.set_index,
           sku_image: group.image,
           sku_description: group.description || '',
@@ -2318,9 +2340,9 @@ async function shopeeHandlePush(env, taskId, ctx, request) {
   const planRecords = [];
   for (let bi = 0; bi < allJobs.length; bi++) {
     const j = allJobs[bi];
-    const planId = uuid();
+    const planId = uuid(16);
     planRecords.push({ id: planId, task_id: taskId, sub_task_id: j.sub_task_id, webhook_type: j.webhook_type, user_id: ownerId,
-      webhook_url: j.url || '', payload: JSON.stringify({ ...j.data, plan_id: planId, workflow_type: j.webhook_type }), batch_order: bi });
+      webhook_url: 'workflow://image-workflow', payload: JSON.stringify({ ...j.data, plan_id: planId, workflow_type: j.webhook_type }), batch_order: bi });
   }
   if (planRecords.length > 0) await shopeeCreatePushPlans(env, planRecords);
 
@@ -2331,7 +2353,9 @@ async function shopeeHandlePush(env, taskId, ctx, request) {
       message: '测试模式：已创建 ' + subTasks.length + ' 个子任务、' + planRecords.length + ' 个推送计划' });
   }
   ctx.waitUntil(shopeeReleaseTaskQueue(env, taskId, ctx));
-  return json({ success: true, task_id: taskId, sub_tasks: subTasks, total_plans: planRecords.length, jobs_count: planRecords.length, required_credits: requiredCredits, message: '已创建 ' + planRecords.length + ' 个推送计划' });
+  return json({ success: true, task_id: taskId, sub_tasks: subTasks, total_plans: planRecords.length, jobs_count: planRecords.length,
+    required_credits: requiredCredits, metadata_skipped: skipMetadata,
+    message: '已创建 ' + planRecords.length + ' 个推送计划' + (skipMetadata ? '，本组未配置元数据密钥，已跳过标题生成' : '') });
 }
 
 function workflowPlanWhereClause(flags, alias = '') {
@@ -2350,8 +2374,7 @@ const MAX_QUEUE_DISPATCHES_PER_RUN = 100;
 const QUEUE_USER_TURN_SIZE = 10;
 const PUSH_PLAN_MAX_RETRIES = 3;
 const PUSH_PLAN_RETRY_DELAYS_SECONDS = [30, 120, 300];
-const PUSH_WEBHOOK_TIMEOUT_MS = 300_000;
-const PUSH_PLAN_DISPATCH_TIMEOUT_SECONDS = (PUSH_WEBHOOK_TIMEOUT_MS / 1000) + 60;
+const PUSH_PLAN_DISPATCH_TIMEOUT_SECONDS = 360;
 
 async function getPendingPlansForRelease(env, planTable, taskId, imageLimit, metadataLimit, flags, dispatchBudget) {
   const safeTable = normalizePushPlanTable(planTable);
@@ -2386,53 +2409,6 @@ async function shopeeReleaseTaskQueue(env, taskId, ctx, dispatchBudget) {
     return await releaseTaskPlans(env, 'ews_shopee_push_plans', 'shopee', taskId, ctx, dispatchBudget);
   } catch (err) { console.error('shopeeReleaseTaskQueue error:', err.message); }
   return 0;
-}
-
-async function pushToWebhook(url, data) {
-  if (!url) {
-    const missingUrl = new Error('Webhook地址未配置');
-    missingUrl.retryable = false;
-    throw missingUrl;
-  }
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), PUSH_WEBHOOK_TIMEOUT_MS);
-  try {
-    const resp = await fetch(url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(data),
-      signal: controller.signal,
-    });
-    if (resp.status !== 202) {
-      const responseError = new Error('Webhook响应异常: HTTP ' + resp.status + '，预期 HTTP 202');
-      responseError.retryable = resp.ok || resp.status === 408 || resp.status === 425 || resp.status === 429 || resp.status >= 500;
-      throw responseError;
-    }
-    let ack;
-    try { ack = await resp.json(); }
-    catch (_) {
-      const invalidJson = new Error('Webhook ACK不是有效JSON');
-      invalidJson.retryable = true;
-      throw invalidJson;
-    }
-    const expectedPlanId = String(data?.plan_id || '');
-    if (ack?.success !== true || ack?.status !== 'accepted' || String(ack?.plan_id || '') !== expectedPlanId) {
-      const invalidAck = new Error('Webhook ACK校验失败');
-      invalidAck.retryable = true;
-      throw invalidAck;
-    }
-    return ack;
-  } catch (err) {
-    if (err?.name === 'AbortError') {
-      const timeout = new Error(`Webhook请求超过${PUSH_WEBHOOK_TIMEOUT_MS / 1000}秒未确认接收`);
-      timeout.retryable = false;
-      throw timeout;
-    }
-    if (err.retryable === undefined) err.retryable = true;
-    throw err;
-  } finally {
-    clearTimeout(timer);
-  }
 }
 
 async function markPushPlanFailed(env, planTable, planId, message, expectedStatus = 'processing') {
@@ -2561,14 +2537,21 @@ async function claimPushPlan(env, planTable, plan, taskId, userId, imageConcurre
 
 async function dispatchPushPlan(env, planTable, taskId, plan) {
   try {
-    let payload;
-    try { payload = JSON.parse(plan.payload); }
-    catch (err) { err.retryable = false; throw err; }
-    await pushToWebhook(plan.webhook_url, payload);
+    const task = await getTaskIndex(env, taskId);
+    if (!task || isTaskExpired(task)) throw Object.assign(new Error('任务不存在或已过期'), { retryable: false });
+    const secret = await callbackSecretForTask(env, task);
+    const ack = await createImageWorkflow(env, pushPlanPlatform(planTable), plan, secret, async body => {
+      const request = new Request(new URL('/api/callback', env.CALLBACK_ORIGIN), {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+      });
+      const response = await handleCallback(request, env);
+      if (!response.ok) throw new Error('重放工作流结果失败');
+    });
     await env.DB.prepare(`UPDATE ${normalizePushPlanTable(planTable)}
       SET status='processing', processing_at=datetime('now'), updated_at=datetime('now')
       WHERE id=? AND task_id=? AND status='processing' AND processing_at=? AND retry_count=?`)
       .bind(plan.id, taskId, plan.processing_at, plan.retry_count).run();
+    return ack;
   } catch (err) {
     if (err.retryable !== false && await schedulePushPlanRetry(env, planTable, plan.id, taskId, plan.retry_count, err.message)) return;
     const terminalMessage = err.retryable === false ? err.message : `${err.message}；已达到自动重试上限`;
@@ -2579,13 +2562,17 @@ async function dispatchPushPlan(env, planTable, taskId, plan) {
 }
 
 async function releaseTaskPlans(env, planTable, platform, taskId, ctx, dispatchBudget) {
+  if (JST_PAUSED && platform === 'jst') return 0;
   const taskOwner = await getOne(env, "SELECT user_id,group_id FROM ews_tasks WHERE id=?", [taskId]);
+  if (!taskOwner) return 0;
   const ownerId = taskOwner?.user_id || '';
   const { config, owner: workflowUser } = await effectiveWorkflowConfig(env, platform, ownerId, taskOwner?.group_id);
   const workflowFlags = workflowExecutionFlags(config);
+  const { configured } = await getGroupModels(env, taskOwner.group_id);
+  if (!configured.metadata) workflowFlags.title = false;
   const imageConcurrencyLimit = normalizeUserImageConcurrencyLimit(workflowUser?.image_concurrency_limit);
   const imageActive = await getUserImageActiveCount(env, ownerId);
-  const imageAvailable = Math.max(0, imageConcurrencyLimit - imageActive);
+  const imageAvailable = configured.lk888 || configured.grsai ? Math.max(0, imageConcurrencyLimit - imageActive) : 0;
   const metadataActive = platform === 'jst' ? await getUserMetadataActiveCount(env, ownerId) : 0;
   const metadataAvailable = Math.max(0, JST_METADATA_CONCURRENCY - metadataActive);
   const budget = Math.max(1, Math.min(parseInt(dispatchBudget) || (imageConcurrencyLimit + FAST_PLAN_RELEASE_BATCH), imageConcurrencyLimit + FAST_PLAN_RELEASE_BATCH));
@@ -2593,10 +2580,6 @@ async function releaseTaskPlans(env, planTable, platform, taskId, ctx, dispatchB
   const plans = pendingPlans?.results || [];
   let dispatched = 0;
   for (const plan of plans) {
-    if (!plan.webhook_url) {
-      await markPushPlanFailed(env, planTable, plan.id, 'Webhook地址未配置', 'pending');
-      continue;
-    }
     const claimed = await claimPushPlan(env, planTable, plan, taskId, ownerId, imageConcurrencyLimit);
     if (!claimed) continue;
     if (taskOwner?.user_id && !(await consumeUserCredit(env, taskOwner.user_id))) {
@@ -2605,7 +2588,7 @@ async function releaseTaskPlans(env, planTable, platform, taskId, ctx, dispatchB
     }
     try {
       const dispatchClaim = await getOne(env, `SELECT processing_at, retry_count FROM ${normalizePushPlanTable(planTable)} WHERE id=? AND task_id=? AND status='dispatching'`, [plan.id, taskId]);
-      if (!dispatchClaim?.processing_at) throw new Error('Webhook投递状态丢失');
+      if (!dispatchClaim?.processing_at) throw new Error('工作流投递状态丢失');
       await env.PUSH_DISPATCH_EVENTS.send({
         kind: 'push_plan_dispatch',
         platform,
@@ -2616,7 +2599,7 @@ async function releaseTaskPlans(env, planTable, platform, taskId, ctx, dispatchB
       });
       dispatched++;
     } catch (err) {
-      const message = `Webhook投递入队失败: ${err.message || 'Queue send failed'}`;
+      const message = `工作流投递入队失败: ${err.message || 'Queue send failed'}`;
       if (await schedulePushPlanRetry(env, planTable, plan.id, taskId, plan.retry_count, message)) continue;
       const failed = await markPushPlanFailed(env, planTable, plan.id, `${message}；已达到自动重试上限`, 'dispatching');
       if (failed) await refundTaskCredit(env, taskId);
@@ -2669,7 +2652,7 @@ async function dispatchPendingPushPlansFairly(env, ctx) {
     FROM ews_jst_push_plans p
       JOIN ews_tasks i ON i.id=p.task_id
       JOIN ews_jst_tasks t ON t.id=p.task_id
-    WHERE p.status='pending' AND (p.next_retry_at='' OR p.next_retry_at<=datetime('now'))
+    WHERE ?=0 AND p.status='pending' AND (p.next_retry_at='' OR p.next_retry_at<=datetime('now'))
       AND t.status IN ('processing','partial_failed')
       AND COALESCE(t.queue_mode, 'auto') != 'manual'
     GROUP BY p.task_id, COALESCE(NULLIF(p.user_id, ''), NULLIF(i.user_id, ''), 'admin')
@@ -2688,7 +2671,7 @@ async function dispatchPendingPushPlansFairly(env, ctx) {
   )
   SELECT platform, task_id, user_id, oldest FROM ranked
   WHERE task_rank=1
-  ORDER BY CASE WHEN user_id > ? THEN 0 ELSE 1 END, user_id ASC LIMIT ?`, [lastUserId, MAX_QUEUE_USERS_PER_RUN]);
+  ORDER BY CASE WHEN user_id > ? THEN 0 ELSE 1 END, user_id ASC LIMIT ?`, [Number(JST_PAUSED), lastUserId, MAX_QUEUE_USERS_PER_RUN]);
   let candidates = result?.results || [];
   let remainingDispatches = MAX_QUEUE_DISPATCHES_PER_RUN;
   let servedUserId = '';
@@ -2945,7 +2928,9 @@ async function findUploadTicketPlan(env, idx, body) {
   if (!subTask) throw callbackPermanentError('sub_task_id 不属于当前任务');
   const planTable = idx.platform === 'shopee' ? 'ews_shopee_push_plans' : 'ews_jst_push_plans';
   const plan = await findProcessingCallbackPlan(env, planTable, body.task_id, `${imageType}_${imagePosition}`, subTaskId, String(body.plan_id || '').trim());
-  if (!plan) throw callbackPermanentError('图片计划不存在或不在处理中');
+  if (!plan || (body.workflow_attempt !== undefined && plan.retry_count !== body.workflow_attempt)) {
+    throw callbackPermanentError('图片计划不存在或不在处理中');
+  }
   return { plan, imageType, imagePosition, subTaskId };
 }
 
@@ -3086,11 +3071,19 @@ async function processNativeCallbackQueue(batch, env, ctx) {
             ? 'ews_shopee_push_plans'
             : '';
         if (!planTable || !item.task_id || !item.plan_id || !item.dispatch_started_at || !Number.isInteger(item.retry_count)) {
-          throw callbackPermanentError('Webhook投递消息无效');
+          throw callbackPermanentError('工作流投递消息无效');
         }
         const plan = await getOne(env, `SELECT * FROM ${planTable}
           WHERE id=? AND task_id=? AND status='dispatching' AND processing_at=? AND retry_count=?`,
         [item.plan_id, item.task_id, item.dispatch_started_at, item.retry_count]);
+        if (plan && JST_PAUSED && item.platform === 'jst') {
+          const paused = await env.DB.prepare(`UPDATE ews_jst_push_plans SET status='pending', processing_at='', updated_at=datetime('now')
+            WHERE id=? AND task_id=? AND status='dispatching' AND processing_at=? AND retry_count=?`)
+            .bind(plan.id, item.task_id, item.dispatch_started_at, item.retry_count).run();
+          if (d1Changes(paused)) await refundTaskCredit(env, item.task_id);
+          message.ack();
+          continue;
+        }
         const claimed = plan ? await env.DB.prepare(`UPDATE ${planTable}
           SET status='processing', updated_at=datetime('now')
           WHERE id=? AND task_id=? AND status='dispatching' AND processing_at=? AND retry_count=?`)
@@ -3372,6 +3365,16 @@ async function processCallbackPayload(env, ctx, body, trustedQueuePayload) {
   }
 
   const isShopee = idx.platform === 'shopee';
+  if (body.workflow_attempt !== undefined) {
+    // 原生 Queue 至少投递一次，过滤已结束的计划和上一轮迟到的失败通知。
+    const table = isShopee ? 'ews_shopee_push_plans' : 'ews_jst_push_plans';
+    const current = await getOne(env, `SELECT sub_task_id, retry_count, status FROM ${table}
+      WHERE id=? AND task_id=? AND webhook_type=?`, [body.plan_id || '', task_id, callbackWebhookType(body)]);
+    if (!current || current.status !== 'processing' || current.retry_count !== body.workflow_attempt) {
+      return { success: true, ignored: true };
+    }
+    if (image_type && current.sub_task_id !== sub_task_id) throw callbackPermanentError('图片计划与子任务不一致');
+  }
   const callbackWorkflowType = String(body.workflow_type || '').trim();
   if (callbackWorkflowType === 'sku_title' || (!isShopee && callbackWorkflowType === 'title')) {
     throw callbackPermanentError('旧版独立标题工作流已停用，请使用metadata聚合元数据工作流');
@@ -3502,6 +3505,10 @@ async function processCallbackPayload(env, ctx, body, trustedQueuePayload) {
     const subTaskTable = isShopee ? 'ews_shopee_sub_tasks' : 'ews_jst_sub_tasks';
     const callbackSubTask = await getOne(env, `SELECT id, set_index FROM ${subTaskTable} WHERE id=? AND parent_task_id=?`, [sub_task_id, task_id]);
     if (!callbackSubTask) throw callbackPermanentError('图片回调的 sub_task_id 不属于当前任务');
+    if (image_url && !r2_key && body.workflow_attempt !== undefined) {
+      const ack = await enqueueSidecar(env, { ...body, set_index: callbackSubTask.set_index }, await callbackSecretForTask(env, idx));
+      return { success: true, queued: true, job_id: ack.job_id };
+    }
     await processImageQueuePayload(env, ctx, {
       ...body,
       set_index: callbackSubTask.set_index,
@@ -3667,6 +3674,12 @@ async function handleGetPlans(env, path, idx) {
       if (preview_url && !/^https?:\/\//i.test(preview_url) && publicUrl) preview_url = `${publicUrl}/${preview_url.replace(/^\/+/, '')}`;
     }
     const { user_id, is_image, ...publicPlan } = p;
+    try {
+      const params = JSON.parse(p.payload);
+      delete params.callback_secret;
+      delete params.secret;
+      publicPlan.payload = JSON.stringify(params);
+    } catch { publicPlan.payload = ''; }
     return { ...publicPlan, preview_url };
   }), stats: s });
 }
@@ -3678,8 +3691,21 @@ async function handleRetryPlan(env, path, request, ctx, idx) {
   const plan = await getOne(env, `SELECT * FROM ${plansTable} WHERE id=?`, [planId]);
   if (!plan || plan.task_id !== taskId) return error('计划不存在', 404);
   if (plan.status === 'dispatching' || plan.status === 'processing') return error('计划正在处理中，请勿重复推送', 409);
+  const { configured } = await getGroupModels(env, idx.group_id);
+  if (plan.is_image ? !configured.lk888 && !configured.grsai : !configured.metadata) {
+    return error('请先由本组管理员配置对应的模型密钥', 409);
+  }
   await clearFailedImageQueueForPlan(env, plan);
-  await env.DB.prepare(`UPDATE ${plansTable} SET status='pending', retry_count=0, error='', processing_at='', next_retry_at='', updated_at=datetime('now') WHERE id=?`).bind(planId).run();
+  // 用户显式重做使用新的业务 ID。基础设施重投和定时兜底仍沿用原 ID。
+  const nextId = uuid(16);
+  const payload = { ...JSON.parse(plan.payload), plan_id: nextId, callback_secret: await callbackSecretForTask(env, idx) };
+  const [changed] = await env.DB.batch([
+    env.DB.prepare(`UPDATE ${plansTable} SET id=?, payload=?, webhook_url='workflow://image-workflow',
+      status='pending', retry_count=0, error='', processing_at='', next_retry_at='', updated_at=datetime('now')
+      WHERE id=? AND task_id=? AND status NOT IN ('dispatching','processing')`).bind(nextId, JSON.stringify(payload), planId, taskId),
+    env.DB.prepare(`DELETE FROM image_jobs WHERE plan_id=? AND NOT EXISTS (SELECT 1 FROM ${plansTable} WHERE id=?)`).bind(planId, planId),
+  ]);
+  if (!d1Changes(changed)) return error('计划状态已变更，请刷新后重试', 409);
   await reconcileTaskStatusForPushPlans(env, plansTable, taskId, 'retry plan resumed', { resumeWhenNoFailures: true });
   if (idx.platform === 'jst') ctx.waitUntil(jstReleaseTaskQueue(env, taskId, ctx));
   else ctx.waitUntil(shopeeReleaseTaskQueue(env, taskId, ctx));
@@ -4218,6 +4244,7 @@ async function handleUpload(request, env) {
   const task = await getTaskIndex(env, taskId);
   if (!task) return error('任务不存在', 404);
   if (!canControlTask(request.auth, task)) return error('无权访问该任务', 403);
+  if (JST_PAUSED && task.platform === 'jst') return jstPausedResponse();
   if (isTaskExpired(task)) return error('任务缓存已过期', 410);
   const maxSize = folder === 'size-chart' ? 2 * 1024 * 1024 : 10 * 1024 * 1024;
   if (file.size > maxSize) return error(folder === 'size-chart' ? '尺码表文件不能超过 2MB' : '文件大小不能超过 10MB', 400);

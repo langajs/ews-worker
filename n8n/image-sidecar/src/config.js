@@ -33,6 +33,7 @@ export function loadConfig(environment = process.env) {
     callbackAttempts: integer(environment.CALLBACK_ATTEMPTS, 5, 1, 10),
     ticketOrigin: ticketOrigin(environment.TICKET_ORIGIN),
     serviceSecret,
+    workflowServiceToken: String(environment.WORKFLOW_SERVICE_TOKEN || '').trim(),
     sourceHostAllowlist: String(environment.SOURCE_HOST_ALLOWLIST || '')
       .split(',').map(value => value.trim().toLowerCase()).filter(Boolean),
     allowBenchmarkDns: enabled(environment.ALLOW_BENCHMARK_DNS),

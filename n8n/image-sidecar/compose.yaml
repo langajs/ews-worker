@@ -19,6 +19,7 @@ services:
     restart: unless-stopped
     environment: &image-environment
       IMAGE_SERVICE_SECRET: ${IMAGE_SERVICE_SECRET:?IMAGE_SERVICE_SECRET is required}
+      WORKFLOW_SERVICE_TOKEN: ${WORKFLOW_SERVICE_TOKEN:-}
       REDIS_URL: redis://valkey:6379
       TICKET_ORIGIN: ${TICKET_ORIGIN:-https://ewsz.langaj.cc}
       WORKER_CONCURRENCY: ${WORKER_CONCURRENCY:-8}

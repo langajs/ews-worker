@@ -63,9 +63,17 @@ export async function assertPublicResolution(url, config, resolve = lookup) {
   if (blocked) throw new ProcessingError(`图片源URL解析到内网地址: ${blocked.address}`, false);
 }
 
-export function validateImageJob(body, config) {
+export function validateImageJob(body, config, authorization) {
   if (!body || typeof body !== 'object' || Array.isArray(body)) throw new ProcessingError('请求体必须是JSON对象', false);
-  if (!secretsEqual(body.callback_secret, config.serviceSecret)) throw new ProcessingError('图片服务鉴权失败', false);
+  // 带服务令牌的请求保留分组回调密钥。显式提供错误令牌时不可降级为旧凭证。
+  const authenticated = config.workflowServiceToken && authorization !== undefined
+    ? secretsEqual(authorization, `Bearer ${config.workflowServiceToken}`)
+    : secretsEqual(body.callback_secret, config.serviceSecret);
+  if (!authenticated) throw new ProcessingError('图片服务鉴权失败', false);
+  if (typeof body.callback_secret !== 'string') throw new ProcessingError('图片处理请求缺少回调密钥', false);
+  if (body.workflow_attempt !== undefined && (!Number.isSafeInteger(body.workflow_attempt) || body.workflow_attempt < 0)) {
+    throw new ProcessingError('工作流重试次数无效', false);
+  }
   const required = ['source_url', 'ticket_url', 'task_id', 'plan_id', 'sub_task_id', 'image_type', 'image_position'];
   if (required.some(key => body[key] === undefined || String(body[key]).trim() === '')) {
     throw new ProcessingError('图片处理请求缺少必要字段', false);
@@ -83,6 +91,7 @@ export function validateImageJob(body, config) {
     callback_secret: String(body.callback_secret),
     task_id: String(body.task_id),
     plan_id: String(body.plan_id),
+    ...(body.workflow_attempt !== undefined && { workflow_attempt: body.workflow_attempt }),
     sub_task_id: String(body.sub_task_id),
     set_index: Number.parseInt(body.set_index, 10) || 0,
     image_type: String(body.image_type),

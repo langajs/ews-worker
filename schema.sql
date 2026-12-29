@@ -523,3 +523,62 @@ CREATE TABLE IF NOT EXISTS ews_shopee_export_records (
   created_at TEXT NOT NULL DEFAULT (datetime('now')),
   FOREIGN KEY (task_id) REFERENCES ews_tasks(id) ON DELETE CASCADE
 );
+
+-- 两个平台共用。已有提示词不覆盖，种子数据见 migrations/0020_seed_workflow_prompts.sql。
+CREATE TABLE IF NOT EXISTS prompts (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  prompt_key TEXT NOT NULL,
+  version INTEGER NOT NULL DEFAULT 1,
+  content TEXT NOT NULL,
+  is_active INTEGER NOT NULL DEFAULT 1,
+  updated_at INTEGER DEFAULT (unixepoch()),
+  UNIQUE (prompt_key, version)
+);
+CREATE INDEX IF NOT EXISTS idx_prompts_active ON prompts (prompt_key, is_active);
+
+CREATE TABLE IF NOT EXISTS image_jobs (
+  plan_id TEXT NOT NULL,
+  attempt INTEGER NOT NULL DEFAULT 0,
+  provider TEXT NOT NULL,
+  grsai_task_id TEXT,
+  status TEXT NOT NULL,
+  result_json TEXT,
+  started_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (plan_id, attempt, provider)
+);
+
+-- 与任务保留期一致，包括用户删除任务和重新生成整套计划。
+CREATE TRIGGER IF NOT EXISTS ews_jst_drop_image_jobs AFTER DELETE ON ews_jst_push_plans
+BEGIN
+  DELETE FROM image_jobs WHERE plan_id=OLD.id;
+END;
+CREATE TRIGGER IF NOT EXISTS ews_shopee_drop_image_jobs AFTER DELETE ON ews_shopee_push_plans
+BEGIN
+  DELETE FROM image_jobs WHERE plan_id=OLD.id;
+END;
+
+-- Shopee 分组的主渠道和模型凭据。密文包含独立随机 IV 和认证标签，未配置为 NULL。
+CREATE TABLE IF NOT EXISTS ews_group_models (
+  group_id TEXT NOT NULL PRIMARY KEY REFERENCES ews_groups(id) ON DELETE CASCADE,
+  primary_provider TEXT NOT NULL DEFAULT 'lk888' CHECK (primary_provider IN ('lk888', 'grsai')),
+  lk888_ciphertext TEXT,
+  grsai_ciphertext TEXT,
+  metadata_ciphertext TEXT,
+  updated_at INTEGER NOT NULL DEFAULT (unixepoch()),
+  lk888_model TEXT NOT NULL DEFAULT 'tt-image-2',
+  grsai_model TEXT NOT NULL DEFAULT 'gpt-image-2'
+);
+
+-- prompts 保留为只读默认值。首次编辑某个键时保存该组默认版本，再创建新版本。
+CREATE TABLE IF NOT EXISTS ews_group_prompts (
+  group_id TEXT NOT NULL REFERENCES ews_groups(id) ON DELETE CASCADE,
+  prompt_key TEXT NOT NULL,
+  version INTEGER NOT NULL CHECK (version >= 1),
+  content TEXT NOT NULL,
+  is_active INTEGER NOT NULL DEFAULT 1 CHECK (is_active IN (0, 1)),
+  updated_at INTEGER NOT NULL DEFAULT (unixepoch()),
+  PRIMARY KEY (group_id, prompt_key, version)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_ews_group_prompts_active
+  ON ews_group_prompts (group_id, prompt_key) WHERE is_active = 1;

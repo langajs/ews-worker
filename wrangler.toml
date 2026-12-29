@@ -11,6 +11,17 @@ fallthrough = true
 [vars]
 R2_ACCOUNT_ID = "8f89a83cd9cc730f7dd298e536eea9b2"
 R2_BUCKET_NAME = "ossapac"
+CALLBACK_ORIGIN = "https://ewsz.langaj.cc"
+
+[[workflows]]
+binding = "IMAGE_WORKFLOW"
+name = "image-workflow"
+class_name = "ImageWorkflow"
+script_name = "image-workflow"
+
+[[vpc_services]]
+binding = "IMAGE_SIDECAR"
+service_id = "01a2bf59-5e04-7673-ace3-e997c884c94c"
 
 [triggers]
 crons = ["*/1 * * * *", "17 */6 * * *"]

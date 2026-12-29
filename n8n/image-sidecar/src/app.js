@@ -34,7 +34,7 @@ export function buildApp({ config, queue, redis }) {
 
   app.post('/v1/image-jobs', async (request, reply) => {
     let body;
-    try { body = validateImageJob(request.body, config); }
+    try { body = validateImageJob(request.body, config, request.headers.authorization); }
     catch (error) {
       const status = error.message === '图片服务鉴权失败' ? 401 : 400;
       return reply.code(status).send({ success: false, retryable: false, error: error.message });
