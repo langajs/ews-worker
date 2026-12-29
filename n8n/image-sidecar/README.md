@@ -1,11 +1,11 @@
 # EWS 单主机图片处理服务
 
-该服务用于承接 n8n 图片工作流的并发输出。Fastify 接入层只做校验和入队，BullMQ/Valkey 保存任务，Sharp Worker 执行下载、JPEG 转码、必要时等比缩小、R2 直传和 Worker callback。
+该服务用于承接 Cloudflare Workflows 输出的图片任务，并兼容历史 n8n 工作流。Fastify 接入层只做鉴权、校验和入队，BullMQ/Valkey 保存任务，Sharp Worker 执行下载、JPEG 转码、必要时等比缩小、R2 直传和 Worker callback。
 
 ## 服务组成
 
 ```text
-n8n
+Cloudflare Workflow / 历史 n8n
   -> POST /v1/image-jobs
   -> Fastify API -> BullMQ -> Valkey AOF
                          -> Sharp Worker
@@ -20,12 +20,12 @@ API 接收任务并持久化后立即返回 `202`。HTTP 并发不会直接扩�
 
 ```powershell
 Copy-Item .env.example .env
-# 编辑 .env，IMAGE_SERVICE_SECRET 必须与 Worker callback_secret 一致
+# 编辑 .env；WORKFLOW_SERVICE_TOKEN 必须与 Worker secret 一致，IMAGE_SERVICE_SECRET 仅用于旧调用方鉴权
 docker compose up -d --build
 docker compose ps
 ```
 
-默认监听宿主机 `0.0.0.0:3000`。公网部署必须在 Caddy、Nginx 或负载均衡器后启用 HTTPS，并通过防火墙限制调用来源。n8n 与服务在同一 Docker 网络时，可以取消 `ports` 并仅使用 `expose`。
+默认监听宿主机 `0.0.0.0:3000`。公网部署必须在 Caddy、Nginx 或负载均衡器后启用 HTTPS，并通过防火墙限制调用来源。Workflow 通过独立的服务令牌提交任务，同时透传各分组的回调密钥。
 
 更新服务：
 

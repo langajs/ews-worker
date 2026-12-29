@@ -59,11 +59,6 @@ import {
   annotateShopeeShippingChannels,
   isShopeePreOrderShippingChannel,
 } from './shopee-preorder.js';
-import {
-  DISTRIBUTED_N8N_INSTALLER_FILENAME,
-  getDistributedN8nInstallerScript,
-  getDistributedN8nWiki,
-} from './admin-deployment-wiki.js';
 import { getUpdateLogWiki } from './update-log.js';
 
 const CORS_HEADERS = {
@@ -293,12 +288,8 @@ export default {
       if (path === '/api/auth/password' && method === 'PUT')
         return requireAuth(request, env, () => handleChangePassword(request, env));
 
-      // --- 管理员部署 Wiki ---
-      if (path === '/api/admin/wiki/distributed-n8n' && method === 'GET')
-        return requireAuth(request, env, () => handleGetDistributedN8nWiki(request));
-      if (path === '/api/admin/wiki/distributed-n8n/script' && method === 'GET')
-        return requireAuth(request, env, () => handleDownloadDistributedN8nScript(request));
-      if (path === '/api/admin/wiki/update-log' && method === 'GET')
+      // --- 管理员更新日志 ---
+      if (path === '/api/admin/update-log' && method === 'GET')
         return requireAuth(request, env, () => handleGetUpdateLog(request, env));
 
       // --- 配置 (支持 ?platform=jst|shopee) ---
@@ -480,39 +471,12 @@ async function handleChangePassword(request, env) {
   return json({ success: true, message: '密码修改成功' });
 }
 
-function adminWikiError(request) {
+function adminUpdateLogError(request) {
   return isSystemAdmin(request.auth) ? null : error('无权访问', 403);
 }
 
-async function handleGetDistributedN8nWiki(request) {
-  const denied = adminWikiError(request);
-  if (denied) return denied;
-  return new Response(JSON.stringify({ success: true, wiki: await getDistributedN8nWiki() }), {
-    headers: {
-      ...CORS_HEADERS,
-      'Content-Type': 'application/json; charset=utf-8',
-      'Cache-Control': 'private, no-store, max-age=0',
-      'X-Content-Type-Options': 'nosniff',
-    },
-  });
-}
-
-async function handleDownloadDistributedN8nScript(request) {
-  const denied = adminWikiError(request);
-  if (denied) return denied;
-  return new Response(getDistributedN8nInstallerScript(), {
-    headers: {
-      ...CORS_HEADERS,
-      'Content-Type': 'text/plain; charset=utf-8',
-      'Content-Disposition': `attachment; filename="${DISTRIBUTED_N8N_INSTALLER_FILENAME}"`,
-      'Cache-Control': 'private, no-store, max-age=0',
-      'X-Content-Type-Options': 'nosniff',
-    },
-  });
-}
-
 async function handleGetUpdateLog(request, env) {
-  const denied = adminWikiError(request);
+  const denied = adminUpdateLogError(request);
   if (denied) return denied;
   let audit = {};
   try {

@@ -68,8 +68,8 @@ function setup(t, handler = handlePrompts) {
 test('only system admins and the group’s own admins can manage prompts and models', async t => {
   for (const handler of [handlePrompts, handleGroupModels]) {
     const call = setup(t, handler);
-    for (const method of ['GET', 'POST', 'PUT']) {
-      for (const auth of [{}, { role: 'user' }, { username: 'other', role: 'admin' }, { role: 'group_admin', group_id: '' }]) {
+    for (const method of ['GET', 'POST', 'PUT', 'DELETE']) {
+      for (const auth of [{}, { role: 'user', group_id: 'team' }, { username: 'other', role: 'admin' }, { role: 'group_admin', group_id: '' }]) {
         assert.equal((await call(method, {}, auth)).status, 403);
       }
       assert.equal((await call(method, {}, manager, 'default')).status, 403);

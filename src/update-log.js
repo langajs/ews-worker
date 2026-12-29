@@ -1,8 +1,23 @@
 const RELEASES = Object.freeze([
   {
+    version: '2026.12.29',
+    date: '2026-12-29',
+    status: '已上线',
+    title: '虾皮生图迁移 Cloudflare Workflows 与分组模型治理',
+    summary: '虾皮图片和商品元数据编排迁移到 Cloudflare Workflows，建立按分组隔离的模型密钥、主备切换和可版本化提示词。',
+    changes: [
+      '虾皮主图、附图、SKU 图和商品元数据由 Worker 直接创建 Workflow 实例，通过持久化步骤、休眠轮询和幂等提交完成编排。',
+      '各分组独立保存加密的 LK888、GRSAI 和 DeepSeek 密钥，默认 LK888 使用 tt-image-2，并可由分组管理员设置主备顺序和模型名称。',
+      '12 个 Shopee 提示词支持分组编辑、版本历史与回滚，任务固定使用读取步骤时的提示词版本。',
+      '模型和提示词仅系统管理员与所属分组管理员可管理；普通用户看不到导航入口，直接访问不会加载配置，后端读写统一返回 403。',
+      '聚水潭能力暂时停用并保留历史数据；在线“部署 Wiki”、外部 n8n 节点安装脚本和相关接口已移除。',
+      '保留本机图片处理 sidecar 作为队列与 R2 直传组件，由 Cloudflare Workflows 完成图片任务提交和回调衔接。',
+    ],
+  },
+  {
     version: '2026.07.28',
     date: '2026-07-28',
-    status: '已上线',
+    status: '已退役',
     title: '分布式 n8n 安装器可靠性修复',
     summary: '修复 Docker 资源不存在时探测命令提前终止的问题，并让空白 Windows 主机自动补齐 Docker 与运行镜像。',
     changes: [
@@ -21,7 +36,7 @@ const RELEASES = Object.freeze([
   {
     version: '2026.07.27',
     date: '2026-07-27',
-    status: '已上线',
+    status: '已退役',
     title: 'Shopee 图片工作流自动备用',
     summary: '保留主图片服务的完整 HTTP 响应，并在主服务任意失败或超时后自动切换备用模型。',
     changes: [
@@ -47,7 +62,7 @@ const RELEASES = Object.freeze([
   {
     version: '2026.07.25-quick',
     date: '2026-07-25',
-    status: '已上线',
+    status: '已退役',
     title: '分布式 n8n 一键部署',
     summary: '以 Docker Desktop 和 CMD 安装器完成节点、凭证、工作流及 Cloudflare Tunnel 的快速部署。',
     changes: [
@@ -71,13 +86,13 @@ const RELEASES = Object.freeze([
 ]);
 
 const STACK = Object.freeze([
-  { layer: '前端', components: 'Cloudflare Pages、HTML、CSS、Vanilla JavaScript', responsibility: '任务创建、模板管理、任务审计与管理员 Wiki；不持有服务端密钥。' },
-  { layer: '边缘 API', components: 'Cloudflare Workers', responsibility: '认证、任务状态机、导出、回调接收、资源调度和用户级并发控制。' },
-  { layer: '业务数据', components: 'Cloudflare D1', responsibility: '用户、任务、模板注册表、推送计划、回调队列与图片状态。' },
+  { layer: '前端', components: 'Cloudflare Pages、HTML、CSS、Vanilla JavaScript', responsibility: '任务创建、模板管理、分组模型与提示词、任务审计；普通用户不显示模型配置入口，浏览器不持久保存密钥。' },
+  { layer: '边缘 API', components: 'Cloudflare Workers', responsibility: '认证、角色与分组边界、任务状态机、分组模型与提示词接口、导出、回调和并发控制。' },
+  { layer: '业务数据', components: 'Cloudflare D1', responsibility: '用户、任务、模板注册表、推送计划、回调队列、图片状态、加密分组密钥与提示词版本。' },
   { layer: '对象存储', components: 'Cloudflare R2、S3 兼容接口', responsibility: '店铺模板、用户上传资源、生成图片和打包下载对象。' },
-  { layer: '异步调度', components: 'Cloudflare Queues、Cron Triggers', responsibility: '回调持久化、图片任务消费、卡死恢复和 72 小时任务清理。' },
-  { layer: 'AI 工作流', components: 'n8n、用户级 Webhook', responsibility: '商品元数据与图片工作流；按用户绑定节点实现水平分流。' },
-  { layer: '图片处理', components: 'Fastify、BullMQ、Valkey、Sharp', responsibility: '单主机异步处理、限流、PNG/JPEG 处理和 R2 直传。' },
+  { layer: '异步调度', components: 'Cloudflare Queues、Cron Triggers', responsibility: '回调持久化、推送计划投递、卡死恢复和 72 小时任务清理。' },
+  { layer: 'AI 工作流', components: 'Cloudflare Workflows、Cloudflare Workers', responsibility: '商品元数据与图片步骤编排、持久化轮询、幂等提交和主备模型自动回退。' },
+  { layer: '图片处理', components: 'Fastify、BullMQ、Valkey、Sharp', responsibility: '独立图片处理队列、限流、PNG/JPEG 处理和 R2 直传。' },
   { layer: '表格适配', components: 'fflate、fast-xml-parser、结构推理、token 注册表', responsibility: '解析 XLSX 隐藏结构并按店铺模板生成可上传文件。' },
 ]);
 
@@ -86,7 +101,7 @@ const TEMPLATE_FLOW = Object.freeze([
   { step: '推理', detail: '扫描工作表并定位 token 行、说明行、数据起始行、分类表和敏感工作表。' },
   { step: '注册', detail: '保存字段语义、列位置、必填性、物流能力、分类 DTS 和 schema hash。' },
   { step: '创建', detail: '任务只提交商品事实和交易参数，服务端校验 Category ID、DTS 范围及模板物流能力。' },
-  { step: '生成', detail: 'n8n 仅负责 AI 外部调用；Worker 根据任务 ID 调度并接收通用回调。' },
+  { step: '生成', detail: 'Cloudflare Workflows 负责模型步骤编排和持久化轮询；Worker 根据任务 ID 调度并接收通用回调。' },
   { step: '导出', detail: '商品语义数据映射到模板 token，Pre-order DTS 写入数字单元格，物流逐列写入 On/Off。' },
 ]);
 
@@ -101,13 +116,13 @@ const ROADMAP = Object.freeze([
   { priority: 'P0', status: '进行中', title: 'Shopee 导出样本验收集', detail: '为不同店铺模板保留匿名结构样本，覆盖预售、二维规格、SKU 图和动态物流列。' },
   { priority: 'P1', status: '计划中', title: '模板兼容性遥测', detail: '汇总未知 token、解析失败阶段和 schema 变化，不记录模板私有值。' },
   { priority: 'P1', status: '计划中', title: '导出审计快照', detail: '记录任务导出时使用的模板版本、字段数量与校验摘要，便于定位平台拒绝原因。' },
-  { priority: 'P2', status: '计划中', title: '节点健康度与容量看板', detail: '聚合用户 webhook 节点的排队深度、回调耗时和图片处理吞吐。' },
+  { priority: 'P2', status: '计划中', title: '工作流运行观测看板', detail: '聚合 Workflow 步骤耗时、主备切换、回调延迟和图片处理吞吐。' },
 ]);
 
 export function getUpdateLogWiki(audit = {}) {
   return {
     version: RELEASES[0].version,
-    updated_at: '2026-07-28T10:00:00+08:00',
+    updated_at: '2026-12-29T19:00:00+08:00',
     title: '更新日志与技术栈',
     subtitle: '记录线上能力、模板系统审计结论、实现边界和接下来的工程更新。',
     audit: {
