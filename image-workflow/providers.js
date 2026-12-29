@@ -206,5 +206,15 @@ export function buildCallback(payload, prepared, result) {
   if (title) {
     return { ...base, products: result.products, ...(result.variation_labels && { variation_labels: result.variation_labels }) };
   }
+  if (result.archive) {
+    return {
+      ...base,
+      r2_key: result.archive.r2_key,
+      sha256: result.archive.sha256,
+      size_bytes: result.archive.size_bytes,
+      content_type: result.archive.content_type,
+      prompt_version: prepared.promptVersion,
+    };
+  }
   return { ...base, image_url: result.imageUrl, prompt_version: prepared.promptVersion };
 }

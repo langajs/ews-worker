@@ -6,7 +6,8 @@ import { runImageWorkflow } from '../image-workflow/run.js';
 import { saveGroupModels } from '../src/group-models.js';
 
 class NonRetryableError extends Error {}
-const imageUrl = 'https://output.example/finished.jpg';
+const imageUrl = 'https://output.example/finished.png';
+const imageBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4]);
 const success = { is_final: true, state: 'success', result_url: imageUrl };
 const grsaiSuccess = { status: 'succeeded', results: [{ url: imageUrl }] };
 const keys = { lk888: 'opaque-lk888-token', grsai: 'opaque-grsai-token', metadata: 'opaque-metadata-token' };
@@ -28,9 +29,20 @@ async function setup(t, respond, settings = { keys }) {
   db.exec(readFileSync(new URL('../migrations/0022_group_model_names.sql', import.meta.url), 'utf8'));
   db.exec(`INSERT INTO prompts(prompt_key,version,content,is_active)
     VALUES ('system',3,'规则',1),('sub_2',4,'场景',1),('sub_2',5,'停用',0)`);
+  const objects = new Map();
   const env = {
     GROUP_MODEL_MASTER_KEY: btoa('a'.repeat(32)),
     GRSAI_KEY: 'forbidden-global', BACKUP_KEY: 'forbidden-global', DEEPSEEK_KEY: 'forbidden-global',
+    R2: {
+      async put(key, value, options) {
+        objects.set(key, { bytes: new Uint8Array(value.slice(0)), ...options });
+      },
+      async head(key) {
+        const object = objects.get(key);
+        return object && { size: object.bytes.byteLength, httpMetadata: object.httpMetadata, customMetadata: object.customMetadata };
+      },
+      async delete(key) { objects.delete(key); },
+    },
     DB: {
       prepare(sql) {
         const stmt = db.prepare(sql);
@@ -50,10 +62,18 @@ async function setup(t, respond, settings = { keys }) {
   const calls = [], callbacks = [], sleeps = [], steps = [], outputs = [];
   const fetch = async (url, init) => {
     const kind = url === payload.callback_url ? 'callback'
+      : url === imageUrl ? 'imageDownload'
       : (url.includes('grsai') ? 'grsai' : url.includes('lk888') ? 'lk888' : 'title') +
         (init.method === 'POST' ? 'Submit' : 'Poll');
     calls.push({ kind, url, init });
     if (kind === 'callback') callbacks.push(JSON.parse(init.body));
+    if (kind === 'imageDownload') {
+      const answer = await respond(kind, calls.filter(call => call.kind === kind).length, env);
+      if (answer instanceof Response) return answer;
+      return new Response(imageBytes, {
+        status: 200, headers: { 'content-type': 'image/png', 'content-length': String(imageBytes.byteLength) },
+      });
+    }
     const answer = await respond(kind, calls.filter(call => call.kind === kind).length, env);
     if (answer instanceof Response) return answer;
     return Response.json(answer ?? (kind === 'callback' ? { success: true, queued: true } : {}));
@@ -88,7 +108,7 @@ async function setup(t, respond, settings = { keys }) {
     return runImageWorkflow({ ...payload, ...override }, step, env, { fetch, NonRetryableError });
   };
   const job = (provider = 'lk888') => db.prepare('SELECT * FROM image_jobs WHERE provider=?').get(provider);
-  return { run, db, calls, callbacks, sleeps, steps, job, outputs, env };
+  return { run, db, calls, callbacks, sleeps, steps, job, outputs, env, objects };
 }
 
 test('primary poll and callback retry independently, with active prompt versions and a replayable result', async t => {
@@ -98,10 +118,10 @@ test('primary poll and callback retry independently, with active prompt versions
     if (kind === 'callback' && n === 1) return new Response(null, { status: 503 });
   });
   assert.equal((await f.run()).status, 'succeeded');
-  assert.deepEqual(f.calls.map(c => c.kind), ['lk888Submit', 'lk888Poll', 'lk888Poll', 'callback', 'callback']);
+  assert.deepEqual(f.calls.map(c => c.kind), ['lk888Submit', 'lk888Poll', 'lk888Poll', 'imageDownload', 'callback', 'callback']);
   assert.equal(JSON.parse(f.calls[0].init.body).prompt, '规则\n场景\n');
   assert.equal(f.calls[0].init.headers.get('Idempotency-Key'), 'plan-0-lk888');
-  assert.ok(f.calls.every(call => call.init.redirect === 'manual'));
+  assert.ok(f.calls.filter(call => call.kind !== 'imageDownload').every(call => call.init.redirect === 'manual'));
   assert.ok(f.calls[1].url.endsWith('p%2F1'));
   assert.deepEqual(f.sleeps, ['poll-wait-primary-0']);
   assert.equal(f.job().grsai_task_id, 'p/1');
@@ -109,7 +129,11 @@ test('primary poll and callback retry independently, with active prompt versions
   assert.equal(f.job().result_json.includes('private-callback'), false);
   const stored = JSON.parse(f.job().result_json);
   assert.equal(stored.plan_id, 'plan');
-  assert.equal(stored.image_url, imageUrl);
+  assert.equal(stored.r2_key, 'ews/task/sub/sub_2_plan.png');
+  assert.equal(stored.content_type, 'image/png');
+  assert.equal(stored.size_bytes, imageBytes.byteLength);
+  assert.match(stored.sha256, /^[a-f0-9]{64}$/);
+  assert.equal(stored.image_url, undefined);
   assert.equal(stored.workflow_attempt, 0);
   assert.deepEqual(stored.prompt_version, { system: 3, position: 4 });
   assert.deepEqual(f.callbacks[0], { ...stored, callback_secret: 'private-callback' });
@@ -131,7 +155,9 @@ test('failed primary switches to backup, updates the active plan and polls the b
   assert.equal(f.job('grsai').status, 'succeeded');
   assert.equal(f.job('grsai').grsai_task_id, '123');
   assert.equal(f.callbacks.length, 1);
-  assert.equal(f.callbacks[0].image_url, imageUrl);
+  assert.equal(f.callbacks[0].r2_key, 'ews/task/sub/sub_2_plan.png');
+  assert.equal(f.callbacks[0].content_type, 'image/png');
+  assert.equal(f.objects.get(f.callbacks[0].r2_key).bytes.byteLength, imageBytes.byteLength);
   assert.ok(f.db.prepare('SELECT processing_at FROM ews_shopee_push_plans').get().processing_at);
 });
 
@@ -173,7 +199,7 @@ test('D1 prompt failure falls back to code defaults, with no resubmission of an 
   const f = await setup(t, kind => kind === 'lk888Poll' ? success : undefined);
   f.db.exec("DROP TABLE prompts; INSERT INTO image_jobs VALUES ('plan',0,'backup','p','pending',NULL,1,1)");
   await f.run();
-  assert.deepEqual(f.calls.map(c => c.kind), ['lk888Poll', 'callback']);
+  assert.deepEqual(f.calls.map(c => c.kind), ['lk888Poll', 'imageDownload', 'callback']);
   assert.deepEqual(f.callbacks[0].prompt_version, { system: 0, position: 0 });
 });
 
@@ -232,7 +258,7 @@ test('group, prompt and model resolve from the task, ignoring caller overrides a
   assert.equal(body.prompt, '分组提示词\n场景\n');
   assert.equal(body.model, 'tt-image-2.6');
   assert.deepEqual(f.callbacks[0].prompt_version, { system: 2, position: 4 });
-  assert.deepEqual(f.calls.map(c => c.kind), ['lk888Submit', 'callback']);
+  assert.deepEqual(f.calls.map(c => c.kind), ['lk888Submit', 'imageDownload', 'callback']);
 });
 
 test('a group without image credentials cannot use global keys or the metadata credential', async t => {
@@ -248,7 +274,7 @@ test('group can reverse provider order and choose a model per provider', async t
     if (kind === 'lk888Submit') return { data: [{ url: imageUrl }] };
   }, { keys, primary: 'grsai', models: { grsai: 'custom-grsai', lk888: 'gpt-image-2' } });
   assert.equal((await f.run()).status, 'succeeded');
-  assert.deepEqual(f.calls.map(c => c.kind), ['grsaiSubmit', 'lk888Submit', 'callback']);
+  assert.deepEqual(f.calls.map(c => c.kind), ['grsaiSubmit', 'lk888Submit', 'imageDownload', 'callback']);
   assert.equal(JSON.parse(f.calls[0].init.body).model, 'custom-grsai');
   assert.equal(JSON.parse(f.calls[1].init.body).params.resolution, '1K');
 });
@@ -263,7 +289,7 @@ test('only explicit 500 creation failures can switch channels and raw errors nev
     });
     await f.run();
     const ambiguous = message === 'gateway timeout';
-    assert.deepEqual(f.calls.map(c => c.kind), ambiguous ? ['lk888Submit', 'callback'] : ['lk888Submit', 'grsaiSubmit', 'callback']);
+    assert.deepEqual(f.calls.map(c => c.kind), ambiguous ? ['lk888Submit', 'callback'] : ['lk888Submit', 'grsaiSubmit', 'imageDownload', 'callback']);
     assert.equal(f.job().status, ambiguous ? 'unknown' : 'failed');
     const stored = JSON.stringify([f.outputs, f.callbacks, f.job(), f.job('grsai')]);
     for (const secret of Object.values(keys)) assert.equal(stored.includes(secret), false);
@@ -279,7 +305,7 @@ test('rotating a group key between submission and poll does not switch credentia
     if (kind === 'lk888Poll') return success;
   });
   assert.equal((await f.run()).status, 'succeeded');
-  assert.deepEqual(f.calls.map(c => c.kind), ['lk888Submit', 'lk888Poll', 'callback']);
+  assert.deepEqual(f.calls.map(c => c.kind), ['lk888Submit', 'lk888Poll', 'imageDownload', 'callback']);
   assert.equal(f.calls[1].init.headers.Authorization, 'Bearer ' + keys.lk888);
   assert.equal(JSON.stringify(f.outputs).includes(keys.lk888), false);
   assert.equal(f.job().grsai_task_id, '99');
@@ -293,6 +319,22 @@ test('a copied pending job with replaced credentials cannot be silently resubmit
   assert.deepEqual(f.calls.map(c => c.kind), ['callback']);
   assert.equal(f.job().status, 'unknown');
   assert.equal(f.callbacks[0].retryable, false);
+});
+
+test('original image archive failure stops without resubmitting the paid model or switching channels', async t => {
+  const f = await setup(t, (kind) => {
+    if (kind === 'lk888Submit') return { task_id: 'accepted' };
+    if (kind === 'lk888Poll') return success;
+    if (kind === 'imageDownload') return new Response(null, { status: 502 });
+  });
+  assert.equal((await f.run()).status, 'failed');
+  assert.deepEqual(f.calls.map(call => call.kind).filter((kind, index, all) => kind !== 'imageDownload' || all.indexOf(kind) === index),
+    ['lk888Submit', 'lk888Poll', 'imageDownload', 'callback']);
+  assert.equal(f.calls.filter(call => call.kind === 'imageDownload').length, 6);
+  assert.equal(f.calls.some(call => call.kind === 'grsaiSubmit'), false);
+  assert.match(f.callbacks[0].error, /模型原始图片保存失败/);
+  assert.equal(f.callbacks[0].retryable, false);
+  assert.equal(f.objects.size, 0);
 });
 
 test('a D1 failure while saving the task id never reruns paid submission or starts the other channel', async t => {

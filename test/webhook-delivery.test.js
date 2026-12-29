@@ -4,7 +4,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
-import { createImageWorkflow, enqueueSidecar } from '../src/workflow-dispatch.js';
+import { createImageWorkflow } from '../src/workflow-dispatch.js';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const workerSource = fs.readFileSync(path.join(root, 'src/index.js'), 'utf8');
@@ -14,7 +14,10 @@ test('queue delivery claims an attempt and uses the workflow binding without a w
   assert.doesNotMatch(workerSource, /pushToWebhook|config\.n8n_\w+_webhook/);
   assert.match(workerSource, /await createImageWorkflow\(/);
   assert.match(wranglerSource, /binding = "IMAGE_WORKFLOW"[\s\S]+script_name = "image-workflow"/);
-  assert.match(wranglerSource, /binding = "IMAGE_SIDECAR"/);
+  assert.doesNotMatch(wranglerSource, /binding = "IMAGE_SIDECAR"/);
+  assert.doesNotMatch(workerSource, /enqueueSidecar|r2-upload-ticket/);
+  const workflowConfig = fs.readFileSync(path.join(root, 'image-workflow/wrangler.toml'), 'utf8');
+  assert.match(workflowConfig, /binding = "R2"[\s\S]*bucket_name = "ossapac"/);
   assert.match(workerSource, /kind: 'push_plan_dispatch'/);
   assert.match(workerSource, /await env\.PUSH_DISPATCH_EVENTS\.send\(/);
   assert.match(workerSource, /dispatch_started_at: dispatchClaim\.processing_at/);
@@ -28,7 +31,6 @@ test('queue delivery claims an attempt and uses the workflow binding without a w
   assert.match(wranglerSource, /binding = "PUSH_DISPATCH_EVENTS"\s+queue = "ews-push-dispatch-events"/);
   assert.match(wranglerSource, /queue = "ews-push-dispatch-events"[\s\S]*?max_batch_size = 1[\s\S]*?max_concurrency = 20/);
 });
-
 function fixture() {
   const db = new DatabaseSync(':memory:');
   db.exec('CREATE TABLE ews_shopee_push_plans (id TEXT); CREATE TABLE ews_jst_push_plans (id TEXT)');
@@ -71,7 +73,6 @@ test('same plan concurrently returns HTTP 202 for a single instance and pins the
   assert.equal(instances.size, 1);
   assert.equal(instances.get('plan-0').callback_url, 'https://ewsz.langaj.cc/api/callback');
 });
-
 test('timeout replays success or permanent failure, blocks uncertain POST, and resumes pending task ID', async () => {
   for (const status of ['succeeded','failed','unknown','pending']) {
     const { dispatch, db, plan, instances } = fixture();
@@ -89,25 +90,5 @@ test('timeout replays success or permanent failure, blocks uncertain POST, and r
       assert.equal(instances.size, 0);
       if (status !== 'unknown') assert.deepEqual(replays, [{ ...result, workflow_attempt: 1, callback_secret: 'group' }]);
     }
-  }
-});
-
-test('sidecar transport authenticates independently and requires durable acknowledgement', async () => {
-  const { env, plan } = fixture();
-  env.WORKFLOW_SERVICE_TOKEN = 'transport';
-  const body = { ...JSON.parse(plan.payload), image_url: 'https://example.org/1.jpg', workflow_attempt: 0 };
-  env.IMAGE_SIDECAR = { async fetch(url, init) {
-    assert.equal(url, 'http://ews-image-sidecar:3000/v1/image-jobs');
-    assert.equal(init.headers.Authorization, 'Bearer transport');
-    const job = JSON.parse(init.body);
-    assert.equal(job.callback_secret, 'group');
-    assert.equal(job.source_url, body.image_url);
-    assert.equal(job.ticket_url, 'https://ewsz.langaj.cc/api/internal/r2-upload-ticket');
-    return Response.json({ success: true, duplicate: true, job_id: 'job' }, { status: 202 });
-  } };
-  assert.equal((await enqueueSidecar(env, body, 'group')).job_id, 'job');
-  for (const status of [403,429,503,200]) {
-    env.IMAGE_SIDECAR.fetch = async () => new Response(null, { status });
-    await assert.rejects(enqueueSidecar(env, body, 'group'), { permanent: status === 403 });
   }
 });

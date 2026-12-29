@@ -4,14 +4,15 @@ const RELEASES = Object.freeze([
     date: '2026-12-29',
     status: '已上线',
     title: '虾皮生图迁移 Cloudflare Workflows 与分组模型治理',
-    summary: '虾皮图片和商品元数据编排迁移到 Cloudflare Workflows，建立按分组隔离的模型密钥、主备切换和可版本化提示词。',
+    summary: '虾皮图片和商品元数据编排迁移到 Cloudflare Workflows，建立按分组隔离的模型密钥、主备切换和可版本化提示词，并移除独立图片 sidecar。',
     changes: [
       '虾皮主图、附图、SKU 图和商品元数据由 Worker 直接创建 Workflow 实例，通过持久化步骤、休眠轮询和幂等提交完成编排。',
       '各分组独立保存加密的 LK888、GRSAI 和 DeepSeek 密钥，默认 LK888 使用 tt-image-2，并可由分组管理员设置主备顺序和模型名称。',
       '12 个 Shopee 提示词支持分组编辑、版本历史与回滚，任务固定使用读取步骤时的提示词版本。',
       '模型和提示词仅系统管理员与所属分组管理员可管理；普通用户看不到导航入口，直接访问不会加载配置，后端读写统一返回 403。',
       '聚水潭能力暂时停用并保留历史数据；在线“部署 Wiki”、外部 n8n 节点安装脚本和相关接口已移除。',
-      '保留本机图片处理 sidecar 作为队列与 R2 直传组件，由 Cloudflare Workflows 完成图片任务提交和回调衔接。',
+      '免费套餐下 WASM 图片编解码超出每步 10ms CPU 限制，因此采用原图落 R2 方案；打包下载时由浏览器把原图转换为 JPEG。',
+      '移除独立图片 sidecar、VPC 绑定、R2 上传票据和远程队列链路，图片下载、R2 直传与最终回调全部由 Workflow 自主完成。',
     ],
   },
   {
@@ -92,7 +93,7 @@ const STACK = Object.freeze([
   { layer: '对象存储', components: 'Cloudflare R2、S3 兼容接口', responsibility: '店铺模板、用户上传资源、生成图片和打包下载对象。' },
   { layer: '异步调度', components: 'Cloudflare Queues、Cron Triggers', responsibility: '回调持久化、推送计划投递、卡死恢复和 72 小时任务清理。' },
   { layer: 'AI 工作流', components: 'Cloudflare Workflows、Cloudflare Workers', responsibility: '商品元数据与图片步骤编排、持久化轮询、幂等提交和主备模型自动回退。' },
-  { layer: '图片处理', components: 'Fastify、BullMQ、Valkey、Sharp', responsibility: '独立图片处理队列、限流、PNG/JPEG 处理和 R2 直传。' },
+  { layer: '图片归档与下载', components: 'Cloudflare Workflows、R2、浏览器 Canvas', responsibility: 'Workflow 保存模型原始图片，打包下载时由浏览器转码为 JPEG。' },
   { layer: '表格适配', components: 'fflate、fast-xml-parser、结构推理、token 注册表', responsibility: '解析 XLSX 隐藏结构并按店铺模板生成可上传文件。' },
 ]);
 

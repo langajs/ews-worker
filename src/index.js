@@ -1,6 +1,5 @@
 // EWS - Cloudflare Worker 主入口（统一路由 + 分平台分发）
 
-import { AwsClient } from 'aws4fetch';
 import {
   query, getOne, getConfig, updateConfig, getPlatformConfig,
   getGroupList, getGroupById, createGroup, updateGroup,
@@ -49,7 +48,8 @@ import {
 } from './admin-access.js';
 import { handlePrompts } from './prompts.js';
 import { getGroupModels, handleGroupModels } from './group-models.js';
-import { createImageWorkflow, enqueueSidecar } from './workflow-dispatch.js';
+import { createImageWorkflow } from './workflow-dispatch.js';
+import { validateArchivedImageObject } from './image-archive.js';
 import { applyWorkflowOverrides, normalizeWorkflowConfig } from './workflow-config.js';
 import {
   buildShopeeWorkbook, compareShopeeTemplateSemantics, parseShopeeTemplate, sha256Hex,
@@ -359,9 +359,6 @@ export default {
       // --- 回调 ---
       if (path === '/api/callback' && method === 'POST')
         return handleCallback(request, env, ctx);
-      if (path === '/api/internal/r2-upload-ticket' && method === 'POST')
-        return handleR2UploadTicket(request, env);
-
       // --- 上传 ---
       if (path === '/api/upload' && method === 'POST')
         return requireAuth(request, env, () => handleUpload(request, env));
@@ -2682,8 +2679,6 @@ const DEFAULT_PUSH_PLAN_TIMEOUT_MINUTES = 20;
 const MAX_PUSH_PLAN_TIMEOUT_MINUTES = 1440;
 const CALLBACK_QUEUE_INLINE_MAX_BYTES = 48 * 1024;
 const CALLBACK_INBOX_PREFIX = 'ews-callback-inbox/';
-const R2_UPLOAD_TICKET_TTL_SECONDS = 300;
-const R2_UPLOAD_MAX_BYTES = 1900000;
 
 function d1Changes(result) {
   const meta = result?.meta || {};
@@ -2873,85 +2868,6 @@ async function recoverStaleImageQueue(env) {
     WHERE status='processing' AND attempts < ?
       AND (processing_at IS NULL OR processing_at='' OR processing_at < datetime('now', '-2 minutes'))`)
     .bind(IMAGE_QUEUE_MAX_ATTEMPTS).run();
-}
-
-function imageObjectKey(taskId, subTaskId, imageType, imagePosition, planId) {
-  const safe = value => String(value || '').replace(/[^A-Za-z0-9_-]/g, '_');
-  return `ews/${safe(taskId)}/${safe(subTaskId)}/${safe(imageType)}_${parseInt(imagePosition)}_${safe(planId)}.jpg`;
-}
-
-async function findUploadTicketPlan(env, idx, body) {
-  const imageType = String(body.image_type || '').trim();
-  const imagePosition = parseInt(body.image_position);
-  if (!['main', 'sub', 'detail', 'sku'].includes(imageType)) throw callbackPermanentError('无效的图片类型');
-  if (!Number.isInteger(imagePosition) || imagePosition < 1) throw callbackPermanentError('图片位置无效');
-  const subTaskId = String(body.sub_task_id || '').trim();
-  if (!subTaskId) throw callbackPermanentError('缺少 sub_task_id');
-  const subTaskTable = idx.platform === 'shopee' ? 'ews_shopee_sub_tasks' : 'ews_jst_sub_tasks';
-  const subTask = await getOne(env, `SELECT id FROM ${subTaskTable} WHERE id=? AND parent_task_id=?`, [subTaskId, body.task_id]);
-  if (!subTask) throw callbackPermanentError('sub_task_id 不属于当前任务');
-  const planTable = idx.platform === 'shopee' ? 'ews_shopee_push_plans' : 'ews_jst_push_plans';
-  const plan = await findProcessingCallbackPlan(env, planTable, body.task_id, `${imageType}_${imagePosition}`, subTaskId, String(body.plan_id || '').trim());
-  if (!plan || (body.workflow_attempt !== undefined && plan.retry_count !== body.workflow_attempt)) {
-    throw callbackPermanentError('图片计划不存在或不在处理中');
-  }
-  return { plan, imageType, imagePosition, subTaskId };
-}
-
-async function createR2PresignedPut(env, key, planId, sha256) {
-  const accountId = String(env.R2_ACCOUNT_ID || '').trim();
-  const accessKeyId = String(env.R2_ACCESS_KEY_ID || '').trim();
-  const secretAccessKey = String(env.R2_SECRET_ACCESS_KEY || '').trim();
-  if (!accountId || !accessKeyId || !secretAccessKey) throw new Error('R2 S3 上传凭据尚未配置');
-  const bucket = String(env.R2_BUCKET_NAME || 'ossapac').trim();
-  const encodedKey = key.split('/').map(encodeURIComponent).join('/');
-  const url = new URL(`https://${accountId}.r2.cloudflarestorage.com/${encodeURIComponent(bucket)}/${encodedKey}`);
-  url.searchParams.set('X-Amz-Expires', String(R2_UPLOAD_TICKET_TTL_SECONDS));
-  const headers = {
-    'content-type': 'image/jpeg',
-    'x-amz-meta-plan-id': planId,
-    'x-amz-meta-sha256': sha256,
-  };
-  const signer = new AwsClient({ accessKeyId, secretAccessKey, service: 's3', region: 'auto', retries: 0 });
-  const request = await signer.sign(url, { method: 'PUT', headers, aws: { signQuery: true, allHeaders: true } });
-  return { uploadUrl: request.url, headers };
-}
-
-async function handleR2UploadTicket(request, env) {
-  const body = await parseBody(request);
-  if (!body || typeof body !== 'object' || typeof body.get === 'function') return error('无效的请求体', 400);
-  const taskId = String(body.task_id || '').trim();
-  if (!taskId) return error('缺少 task_id', 400);
-  const idx = await getTaskIndex(env, taskId);
-  if (!idx) return error('任务不存在', 404);
-  const callbackSecret = await callbackSecretForTask(env, idx);
-  const receivedSecret = body.secret ?? body.callback_secret;
-  if (callbackSecret && receivedSecret !== callbackSecret) return error('上传票据密钥无效', 403);
-  if (isTaskExpired(idx)) return json({ success: false, retryable: false, error: '任务缓存已过期' }, 410);
-  const contentType = String(body.content_type || '').toLowerCase();
-  const sizeBytes = parseInt(body.size_bytes);
-  const sha256 = String(body.sha256 || '').toLowerCase();
-  if (contentType !== 'image/jpeg') return error('上传图片必须为 image/jpeg', 400);
-  if (!Number.isInteger(sizeBytes) || sizeBytes < 1 || sizeBytes > R2_UPLOAD_MAX_BYTES) return error(`上传图片必须小于 ${R2_UPLOAD_MAX_BYTES} bytes`, 400);
-  if (!/^[a-f0-9]{64}$/.test(sha256)) return error('图片 sha256 无效', 400);
-  try {
-    const ticketPlan = await findUploadTicketPlan(env, idx, { ...body, task_id: taskId });
-    const r2Key = imageObjectKey(taskId, ticketPlan.subTaskId, ticketPlan.imageType, ticketPlan.imagePosition, ticketPlan.plan.id);
-    const signed = await createR2PresignedPut(env, r2Key, ticketPlan.plan.id, sha256);
-    return json({
-      success: true,
-      method: 'PUT',
-      upload_url: signed.uploadUrl,
-      headers: signed.headers,
-      r2_key: r2Key,
-      expires_in: R2_UPLOAD_TICKET_TTL_SECONDS,
-      max_size: R2_UPLOAD_MAX_BYTES,
-    });
-  } catch (err) {
-    if (err.permanent) return error(err.message, 400);
-    console.error('R2 upload ticket failed:', err.message);
-    return json({ success: false, retryable: true, error: err.message || 'R2上传票据签发失败' }, 503);
-  }
 }
 
 async function handleCallback(request, env, ctx) {
@@ -3226,20 +3142,10 @@ async function processImageQueueRow(env, ctx, row, limits) {
 
 async function processUploadedR2Image(env, platform, taskId, subTaskId, setIndex, imageType, imagePosition, planId, r2Key, sha256, publicUrl) {
   if (!planId) throw callbackPermanentError('R2图片回调缺少 plan_id');
-  const expectedKey = imageObjectKey(taskId, subTaskId, imageType, imagePosition, planId);
-  if (r2Key !== expectedKey) throw callbackPermanentError('R2图片路径与任务计划不匹配');
   const object = await env.R2.head(r2Key);
   if (!object) throw new Error('R2图片尚未写入完成');
-  const contentType = String(object.httpMetadata?.contentType || '').toLowerCase();
-  const storedSha256 = String(object.customMetadata?.sha256 || '').toLowerCase();
-  const storedPlanId = String(object.customMetadata?.['plan-id'] || '');
-  const invalid = object.size < 1
-    || object.size > R2_UPLOAD_MAX_BYTES
-    || contentType !== 'image/jpeg'
-    || !/^[a-f0-9]{64}$/.test(sha256)
-    || storedSha256 !== sha256
-    || storedPlanId !== planId;
-  if (invalid) {
+  if (!validateArchivedImageObject({ task_id: taskId, sub_task_id: subTaskId, image_type: imageType,
+    image_position: imagePosition, plan_id: planId }, r2Key, sha256, object).valid) {
     await env.R2.delete(r2Key).catch(() => {});
     throw callbackPermanentError('R2图片校验失败');
   }
@@ -3469,10 +3375,6 @@ async function processCallbackPayload(env, ctx, body, trustedQueuePayload) {
     const subTaskTable = isShopee ? 'ews_shopee_sub_tasks' : 'ews_jst_sub_tasks';
     const callbackSubTask = await getOne(env, `SELECT id, set_index FROM ${subTaskTable} WHERE id=? AND parent_task_id=?`, [sub_task_id, task_id]);
     if (!callbackSubTask) throw callbackPermanentError('图片回调的 sub_task_id 不属于当前任务');
-    if (image_url && !r2_key && body.workflow_attempt !== undefined) {
-      const ack = await enqueueSidecar(env, { ...body, set_index: callbackSubTask.set_index }, await callbackSecretForTask(env, idx));
-      return { success: true, queued: true, job_id: ack.job_id };
-    }
     await processImageQueuePayload(env, ctx, {
       ...body,
       set_index: callbackSubTask.set_index,

@@ -3,6 +3,7 @@ import {
   parseSubmission, parsePoll, buildCallback,
 } from './providers.js';
 import { getGroupModels, readGroupCiphertext, readGroupKey } from '../src/group-models.js';
+import { archiveOriginalImage } from '../src/image-archive.js';
 
 const MAX_POLLS = 90;
 const SUBMIT_PRIMARY = {
@@ -16,6 +17,9 @@ const POLL = {
 };
 const CALLBACK = {
   retries: { limit: 5, delay: '5 seconds', backoff: 'constant' }, timeout: '15 seconds',
+};
+const ARCHIVE = {
+  retries: { limit: 5, delay: '10 seconds', backoff: 'exponential' }, timeout: '120 seconds',
 };
 
 function failed(error, retryable = false) {
@@ -198,6 +202,16 @@ async function poll(ctx, name, provider, taskId, snapshot) {
   return failed(`${name} timed out after 900s`, true);
 }
 
+async function archiveModelImage(ctx, name, outcome, promptVersion) {
+  try {
+    const archive = await ctx.step.do(`archive ${name} original`, ARCHIVE, () =>
+      archiveOriginalImage(ctx.env, outcome.imageUrl, ctx.payload, ctx.fetch));
+    return { status: 'succeeded', archive, ...(promptVersion && { promptVersion }) };
+  } catch (err) {
+    return failed(`模型原始图片保存失败: ${err.message}`);
+  }
+}
+
 async function generate(ctx, name, key, prepared) {
   const { step, env, NonRetryableError } = ctx;
   const provider = channel(key[2]);
@@ -218,7 +232,10 @@ async function generate(ctx, name, key, prepared) {
     if (/HTTP (429|425)$/.test(err.message)) return failed(`${provider} 请求限流`, true);
     return uncertain(provider);
   }
-  if (result.status !== 'pending') return result;
+  if (result.status !== 'pending') {
+    return result.status === 'succeeded' && result.imageUrl
+      ? archiveModelImage(ctx, name, result, prepared.promptVersion) : result;
+  }
   if (result.fingerprint && result.fingerprint !== fingerprint) {
     return { ...failed('提交后分组密钥已变更，请核对原任务'), unknown: true };
   }
@@ -231,6 +248,9 @@ async function generate(ctx, name, key, prepared) {
   });
   try {
     const outcome = await poll(ctx, name, provider, result.taskId, snapshot);
+    if (outcome.status === 'succeeded' && outcome.imageUrl) {
+      return archiveModelImage(ctx, name, outcome, promptVersion);
+    }
     return { ...outcome, promptVersion };
   } catch (err) {
     if (isPermanent(err, NonRetryableError)) return failed(`${provider} 任务查询被拒绝`);

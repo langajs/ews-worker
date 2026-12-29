@@ -25,7 +25,9 @@ test('update log combines live audit metrics, releases, stack and roadmap', () =
   assert.ok(wiki.releases.length >= 3);
   assert.ok(wiki.stack.some(item => item.components.includes('Cloudflare Workers')));
   assert.ok(wiki.stack.some(item => item.components.includes('Cloudflare Workflows')));
+  assert.ok(wiki.stack.some(item => item.components.includes('浏览器 Canvas')));
   assert.equal(wiki.stack.some(item => item.components.includes('n8n')), false);
+  assert.equal(wiki.stack.some(item => /Fastify|BullMQ|Valkey|Sharp/.test(item.components)), false);
   assert.match(wiki.template_flow.find(item => item.step === '生成').detail, /Cloudflare Workflows/);
   assert.ok(wiki.template_flow.some(item => item.step === '导出'));
   assert.ok(wiki.template_audit.some(item => item.title.includes('预售物流')));

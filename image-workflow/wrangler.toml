@@ -13,3 +13,7 @@ class_name = "ImageWorkflow"
 binding = "DB"
 database_name = "baseapac"
 database_id = "8a323729-e862-4daf-b29d-24eb4f840715"
+
+[[r2_buckets]]
+binding = "R2"
+bucket_name = "ossapac"

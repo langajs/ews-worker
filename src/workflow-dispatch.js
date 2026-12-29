@@ -1,13 +1,11 @@
 function rejected(message) {
   return Object.assign(new Error(message), { retryable: false });
 }
-
 function accepted(planId, instanceId) {
   return Response.json({
     success: true, status: 'accepted', plan_id: planId, workflow_instance_id: instanceId,
   }, { status: 202 });
 }
-
 export async function createImageWorkflow(env, platform, plan, secret, replay) {
   let body;
   try { body = JSON.parse(plan.payload); }
@@ -22,7 +20,7 @@ export async function createImageWorkflow(env, platform, plan, secret, replay) {
     ...body, platform, attempt, callback_secret: secret,
     callback_url: new URL('/api/callback', env.CALLBACK_ORIGIN).href,
   };
-  // 先查持久化结果。20 分钟兜底或 sidecar 重试只重放回调，不再付费出图。
+  // 先查持久化结果。20 分钟兜底或回调重试只重放结果，不再付费出图。
   const previous = await env.DB.prepare(`SELECT attempt,provider,status,result_json FROM image_jobs
     WHERE plan_id=? ORDER BY attempt DESC,
       CASE status WHEN 'succeeded' THEN 0 WHEN 'pending' THEN 1
@@ -58,24 +56,4 @@ export async function createImageWorkflow(env, platform, plan, secret, replay) {
     if (existing && !['unknown','errored','terminated'].includes(existing.status)) return accepted(plan.id, id);
     throw err;
   }
-}
-
-// 这里的成功仅表示 BullMQ 已持久化任务。须等到 sidecar 直传 R2 并再次回调才能完成计划。
-export async function enqueueSidecar(env, body, secret) {
-  const { task_id, plan_id, sub_task_id, set_index, image_type, image_position, workflow_attempt } = body;
-  const response = await env.IMAGE_SIDECAR.fetch('http://ews-image-sidecar:3000/v1/image-jobs', {
-    method: 'POST', redirect: 'manual', signal: AbortSignal.timeout(12000),
-    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${env.WORKFLOW_SERVICE_TOKEN}` },
-    body: JSON.stringify({
-      task_id, plan_id, sub_task_id, set_index, image_type, image_position, workflow_attempt,
-      callback_secret: secret, source_url: body.image_url,
-      ticket_url: new URL('/api/internal/r2-upload-ticket', env.CALLBACK_ORIGIN).href,
-    }),
-  });
-  const ack = await response.json().catch(() => null);
-  if (response.status !== 202 || ack?.success !== true || !ack.job_id) {
-    const permanent = response.status >= 400 && response.status < 500 && ![408,425,429].includes(response.status);
-    throw Object.assign(new Error(`图片队列未接受任务 (HTTP ${response.status})`), { permanent });
-  }
-  return ack;
 }
